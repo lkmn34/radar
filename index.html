@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Arduino Radar</title>
+<style>
+  html,body{margin:0;height:100%;background:#020a04;color:#4cff7a;font-family:Consolas,monospace;overflow:hidden}
+  body{display:flex;flex-direction:column}
+  header{display:flex;gap:18px;align-items:center;padding:12px 18px;flex-wrap:wrap}
+  button,select{background:#06240f;color:#4cff7a;border:1px solid #4cff7a;border-radius:4px;padding:8px 14px;font:inherit;cursor:pointer}
+  #bilgi{font-size:22px}
+  #durum{opacity:.75}
+  .alarm{color:#ff4d4d}
+  main{flex:1;min-height:0}
+  canvas{width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<header>
+  <button id="baglan">Arduino'ya bağlan</button>
+  <label>Menzil
+    <select id="menzil"><option>50</option><option selected>100</option><option>200</option><option>400</option></select> cm
+  </label>
+  <label><input type="checkbox" id="ters"> Yönü ters çevir</label>
+  <span id="bilgi">Açı: --  Mesafe: --</span>
+  <span id="durum">Bağlı değil</span>
+</header>
+<main><canvas id="c"></canvas></main>
+<script>
+const ALARM_CM = 20;
+const c = document.getElementById('c'), g = c.getContext('2d');
+const el = id => document.getElementById(id);
+let aci = 0, izler = [], gecmis = [];
+
+function veri(satir) {
+  const m = satir.match(/Aci:\s*(-?\d+)\s+Mesafe:\s*(\d+|yok)/);
+  if (!m) return;
+  aci = +m[1];
+  const cm = m[2] === 'yok' ? null : +m[2];
+  const t = performance.now();
+  gecmis.push({aci, t});
+  izler = izler.filter(i => Math.abs(i.aci - aci) > 2);
+  if (cm !== null) izler.push({aci, cm, t});
+  const b = el('bilgi');
+  b.textContent = `Açı: ${aci}°  Mesafe: ${cm === null ? 'yok' : cm + ' cm'}`;
+  b.className = cm !== null && cm <= ALARM_CM ? 'alarm' : '';
+}
+
+function ciz() {
+  const oran = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * oran) || c.height !== Math.round(h * oran)) {
+    c.width = Math.round(w * oran); c.height = Math.round(h * oran);
+  }
+  g.setTransform(oran, 0, 0, oran, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const cx = w / 2, cy = h - 30, R = Math.max(10, Math.min(w / 2 - 50, h - 60));
+  const menzil = +el('menzil').value, ters = el('ters').checked, simdi = performance.now();
+  const nokta = (a, r) => {
+    const rad = (ters ? 180 - a : a) * Math.PI / 180;
+    return [cx + Math.cos(rad) * r, cy - Math.sin(rad) * r];
+  };
+  const cizgi = (a, r, renk, kalin) => {
+    g.strokeStyle = renk; g.lineWidth = kalin;
+    g.beginPath(); g.moveTo(cx, cy); g.lineTo(...nokta(a, r)); g.stroke();
+  };
+  g.font = '14px Consolas,monospace'; g.textAlign = 'center';
+  for (let i = 1; i <= 4; i++) {
+    g.strokeStyle = '#1c6b34'; g.lineWidth = 1;
+    g.beginPath(); g.arc(cx, cy, R * i / 4, Math.PI, 2 * Math.PI); g.stroke();
+    g.fillStyle = '#3fae5f'; g.fillText(menzil * i / 4 + ' cm', cx + R * i / 4, cy + 18);
+  }
+  for (let a = 0; a <= 180; a += 30) {
+    cizgi(a, R, '#14502a', 1);
+    g.fillStyle = '#3fae5f';
+    const p = nokta(a, R + 22); g.fillText(a + '°', p[0], p[1]);
+  }
+  if (ALARM_CM < menzil) {
+    g.strokeStyle = '#7a2020'; g.setLineDash([6, 6]);
+    g.beginPath(); g.arc(cx, cy, R * ALARM_CM / menzil, Math.PI, 2 * Math.PI); g.stroke();
+    g.setLineDash([]);
+  }
+  gecmis = gecmis.filter(i => simdi - i.t < 1200);
+  for (const i of gecmis) cizgi(i.aci, R, `rgba(76,255,122,${0.35 * (1 - (simdi - i.t) / 1200)})`, 6);
+  cizgi(aci, R, '#4cff7a', 2);
+  izler = izler.filter(i => simdi - i.t < 12000);
+  for (const i of izler) {
+    if (i.cm > menzil) continue;
+    const s = 1 - (simdi - i.t) / 12000, p = nokta(i.aci, R * i.cm / menzil);
+    g.fillStyle = i.cm <= ALARM_CM ? `rgba(255,70,70,${s})` : `rgba(120,255,150,${s})`;
+    g.beginPath(); g.arc(p[0], p[1], 7, 0, 2 * Math.PI); g.fill();
+  }
+  requestAnimationFrame(ciz);
+}
+ciz();
+
+el('baglan').onclick = async () => {
+  const durum = el('durum');
+  if (!('serial' in navigator)) {
+    durum.textContent = 'Bu tarayıcı desteklemiyor. Chrome veya Edge ile açın.';
+    return;
+  }
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({baudRate: 9600});
+  } catch (e) {
+    durum.textContent = 'Bağlanamadı. Arduino IDE\'deki Seri Port Ekranını kapatıp tekrar deneyin.';
+    return;
+  }
+  durum.textContent = 'Bağlandı';
+  el('baglan').disabled = true;
+  const cozucu = new TextDecoder();
+  let tampon = '';
+  const okuyucu = port.readable.getReader();
+  try {
+    for (;;) {
+      const {value, done} = await okuyucu.read();
+      if (done) break;
+      tampon += cozucu.decode(value, {stream: true});
+      const satirlar = tampon.split('\n');
+      tampon = satirlar.pop();
+      satirlar.forEach(veri);
+    }
+  } catch (e) {
+  } finally {
+    okuyucu.releaseLock();
+    await port.close().catch(() => {});
+    durum.textContent = 'Bağlantı koptu';
+    el('baglan').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
